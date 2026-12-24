@@ -25,6 +25,9 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=200)
     parser.add_argument("--steps", type=int, default=3)
+    parser.add_argument("--hidden-dim", type=int, default=512)
+    parser.add_argument("--gnn-layers", type=int, default=3)
+    parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
 
     self_check()
@@ -37,6 +40,9 @@ def main() -> None:
         "--epochs", str(args.epochs),
         "--batch-size", str(args.batch_size),
         "--steps", str(args.steps),
+        "--hidden-dim", str(args.hidden_dim),
+        "--gnn-layers", str(args.gnn_layers),
+        "--device", str(args.device),
     ]
     train_main()
     sys.argv = [
@@ -45,6 +51,7 @@ def main() -> None:
         "--checkpoint", str(args.checkpoint),
         "--output", str(args.predictions),
         "--steps", str(args.steps),
+        "--device", str(args.device),
     ]
     evaluate_main()
 

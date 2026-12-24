@@ -13,6 +13,12 @@ from utils.embeddings import encode_texts
 from utils.graph import WEIGHT_COUNTERFACTUAL_ONLY, WEIGHT_FACTUAL_ONLY, WEIGHT_NEITHER, WEIGHT_SHARED
 
 
+def resolve_device(device: str | torch.device | None = None) -> torch.device:
+    if device is None or str(device).lower() == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)
+
+
 def node_weights(n: int, factual: list[int], counterfactual: list[int]) -> torch.Tensor:
     factual_set, counter_set = set(factual), set(counterfactual)
     weights = torch.empty(n, dtype=torch.float32)
@@ -48,17 +54,88 @@ def association_differential(edge_scores: torch.Tensor, src: torch.Tensor, dst: 
     return scores.index_put((src, dst), differential)
 
 
-class SubgraphSelector(nn.Module):
-    """Iterative scene-graph selector. It scores nodes from the question and the textual scene graph. The frozen VLM answers from the image together with the selected subgraph."""
+class RelAttnGNN(nn.Module):
+    """Relational Graph Attention Network (GAT) backbone for updating node representations."""
 
-    def __init__(self, dim: int, reference_samples: int = 4, delete_prob: float = 0.5) -> None:
+    def __init__(self, dim: int, num_layers: int = 3) -> None:
         super().__init__()
         self.dim = dim
+        self.num_layers = num_layers
+        self.lin_node = nn.ModuleList([nn.Linear(dim, dim) for _ in range(num_layers)])
+        self.lin_edge = nn.ModuleList([nn.Linear(dim, dim) for _ in range(num_layers)])
+        self.att_vec = nn.ModuleList([nn.Linear(dim * 3, 1) for _ in range(num_layers)])
+        self.lin_msg_src = nn.ModuleList([nn.Linear(dim, dim) for _ in range(num_layers)])
+        self.lin_msg_e = nn.ModuleList([nn.Linear(dim, dim) for _ in range(num_layers)])
+        self.lin_upd = nn.ModuleList([nn.Linear(dim, dim) for _ in range(num_layers)])
+        self.ln = nn.ModuleList([nn.LayerNorm(dim) for _ in range(num_layers)])
+
+    def forward(self, node_feats: torch.Tensor, edge_index: torch.Tensor, edge_feats: torch.Tensor) -> torch.Tensor:
+        n = node_feats.shape[0]
+        if n == 0 or edge_index.numel() == 0 or edge_feats.shape[0] != edge_index.shape[1]:
+            return node_feats
+        src, dst = edge_index[0], edge_index[1]
+
+        x = node_feats
+        for layer in range(self.num_layers):
+            h = self.lin_node[layer](x)
+            e = self.lin_edge[layer](edge_feats)
+            h_src = h[src]
+            h_dst = h[dst]
+            att_in = torch.cat([h_src, e, h_dst], dim=-1)
+            att_logits = F.leaky_relu(self.att_vec[layer](att_in).squeeze(-1), negative_slope=0.2)
+
+            max_per_dst = torch.full((n,), float("-inf"), device=x.device, dtype=att_logits.dtype)
+            max_per_dst = max_per_dst.scatter_reduce(0, dst, att_logits, reduce="amax", include_self=True)
+            exp_att = torch.exp(att_logits - max_per_dst[dst])
+            sum_per_dst = torch.zeros((n,), device=x.device, dtype=exp_att.dtype)
+            sum_per_dst = sum_per_dst.scatter_add(0, dst, exp_att)
+            att = exp_att / (sum_per_dst[dst] + 1e-9)
+
+            msg = (self.lin_msg_src[layer](h_src) + self.lin_msg_e[layer](e)) * att.unsqueeze(-1)
+            agg = torch.zeros_like(x).index_add(0, dst, msg)
+            upd = F.relu(self.lin_upd[layer](agg))
+            x = self.ln[layer](x + upd)
+        return x
+
+
+class SubgraphSelector(nn.Module):
+    """Iterative scene-graph selector with GAT backbone and Dual-Differential Causal Attention (DDCA).
+
+    It scores nodes from the question and the textual scene graph. The frozen
+    VLM answers from the image together with the selected subgraph.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int = 512,
+        gnn_layers: int = 3,
+        reference_samples: int = 4,
+        delete_prob: float = 0.5,
+    ) -> None:
+        super().__init__()
+        self.dim = dim
+        self.hidden_dim = hidden_dim
+        self.gnn_layers = gnn_layers
         self.reference_samples = reference_samples
         self.delete_prob = delete_prob
-        self.psi = nn.Linear(dim * 2, dim * 2)
-        self.f_theta = nn.Linear(dim * 3, 1)
-        self.g_theta = nn.Linear(dim * 3, 1)
+
+        self.gnn = RelAttnGNN(dim, num_layers=gnn_layers)
+        self.psi = nn.Sequential(
+            nn.Linear(dim * 2, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, dim * 2),
+        )
+        self.f_theta = nn.Sequential(
+            nn.Linear(dim * 3, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.g_theta = nn.Sequential(
+            nn.Linear(dim * 3, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, 1),
+        )
         self.lambda1 = nn.Parameter(torch.tensor(1.0))
         self.lambda2 = nn.Parameter(torch.tensor(1.0))
 
@@ -70,52 +147,96 @@ class SubgraphSelector(nn.Module):
         gamma, beta = self.psi(torch.cat([question, history], dim=0)).chunk(2, dim=0)
         return node_emb * gamma.unsqueeze(0) + beta.unsqueeze(0)
 
-    def _edge_scores(self, nodes: torch.Tensor, edge_emb: torch.Tensor, src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
-        if src.numel() == 0:
-            return nodes.new_zeros((0,))
-        return self.f_theta(torch.cat([nodes[src], nodes[dst], edge_emb], dim=-1)).squeeze(-1)
+    def encode_graph(self, nodes: torch.Tensor, edge_index: torch.Tensor, edge_emb: torch.Tensor) -> torch.Tensor:
+        if edge_index.numel() == 0 or edge_emb.shape[0] != edge_index.shape[1]:
+            return nodes
+        return self.gnn(nodes, edge_index, edge_emb)
 
-    def _alignment(self, nodes: torch.Tensor, question: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
-        scene = nodes[keep].mean(dim=0)
+    def _edge_scores(self, h: torch.Tensor, edge_emb: torch.Tensor, src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+        if src.numel() == 0:
+            return h.new_zeros((0,))
+        return self.f_theta(torch.cat([h[src], h[dst], edge_emb], dim=-1)).squeeze(-1)
+
+    def _alignment(self, h: torch.Tensor, question: torch.Tensor) -> torch.Tensor:
+        scene = h.mean(dim=0)
         packed = torch.cat(
             [
-                nodes,
-                scene.unsqueeze(0).expand(nodes.shape[0], -1),
-                question.unsqueeze(0).expand(nodes.shape[0], -1),
+                h,
+                scene.unsqueeze(0).expand(h.shape[0], -1),
+                question.unsqueeze(0).expand(h.shape[0], -1),
             ],
             dim=-1,
         )
         return self.g_theta(packed).squeeze(-1)
 
-    def _reference_keep(self, n: int, target: int, generator: torch.Generator | None) -> torch.Tensor:
+    def _reference_keep(
+        self,
+        n: int,
+        target: int,
+        device: torch.device,
+        generator: torch.Generator | None,
+    ) -> torch.Tensor:
         """One draw from p_ref(· | Q, G, v_target): delete other nodes, always keep v_target."""
-        keep = torch.ones(n, dtype=torch.bool)
         if n == 1:
-            return keep
-        keep = torch.rand(n, generator=generator) >= self.delete_prob
-        keep[target] = True
-        if int(keep.sum().item()) == n:
+            return torch.ones(n, dtype=torch.bool, device=device)
+        keep_cpu = torch.rand(n, generator=generator) >= self.delete_prob
+        keep_cpu[target] = True
+        if int(keep_cpu.sum().item()) == n:
             others = [index for index in range(n) if index != target]
             drop = others[int(torch.randint(len(others), (1,), generator=generator).item())]
-            keep[drop] = False
-        return keep
+            keep_cpu[drop] = False
+        return keep_cpu.to(device)
 
-    def query_differential(self, nodes: torch.Tensor, question: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
+    def _encode_subgraph(
+        self,
+        modulated_nodes: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_emb: torch.Tensor,
+        keep: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n = modulated_nodes.shape[0]
+        kept_idx = torch.nonzero(keep, as_tuple=False).squeeze(-1)
+        sub_nodes = modulated_nodes[kept_idx]
+        if edge_index.numel() == 0 or edge_emb.shape[0] != edge_index.shape[1]:
+            return sub_nodes, kept_idx
+
+        src, dst = edge_index[0], edge_index[1]
+        edge_mask = keep[src] & keep[dst]
+        if not bool(edge_mask.any().item()):
+            return sub_nodes, kept_idx
+
+        remap = torch.full((n,), -1, dtype=torch.long, device=modulated_nodes.device)
+        remap[kept_idx] = torch.arange(kept_idx.numel(), dtype=torch.long, device=modulated_nodes.device)
+        sub_edge_index = torch.stack([remap[src[edge_mask]], remap[dst[edge_mask]]], dim=0)
+        sub_edge_emb = edge_emb[edge_mask]
+        return self.encode_graph(sub_nodes, sub_edge_index, sub_edge_emb), kept_idx
+
+    def query_differential(
+        self,
+        modulated_nodes: torch.Tensor,
+        h_full: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_emb: torch.Tensor,
+        question: torch.Tensor,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
         """r_qi = g(Q, G, v_i) - mean_b g(Q, G̃_i^{(b)}, v_i).
 
-        The reference distribution is conditioned on the target: each v_i keeps
-        itself and has its own reference graphs.
+        Each reference graph deletes a random subset of nodes other than v_i
+        and recomputes graph-conditioned representations via the shared GAT.
         """
-        n = nodes.shape[0]
-        factual = self._alignment(nodes, question, torch.ones(n, dtype=torch.bool))
+        n = modulated_nodes.shape[0]
+        factual = self._alignment(h_full, question)
         if n == 1 or self.reference_samples < 1:
             return torch.zeros_like(factual)
         total = torch.zeros_like(factual)
         for _ in range(self.reference_samples):
             sample = torch.zeros_like(factual)
             for target in range(n):
-                keep = self._reference_keep(n, target, generator)
-                sample[target] = self._alignment(nodes, question, keep)[target]
+                keep = self._reference_keep(n, target, modulated_nodes.device, generator)
+                sub_h, kept_idx = self._encode_subgraph(modulated_nodes, edge_index, edge_emb, keep)
+                local_target = int(torch.nonzero(kept_idx == target, as_tuple=False).item())
+                sample[target] = self._alignment(sub_h, question)[local_target]
             total = total + sample
         return factual - total / float(self.reference_samples)
 
@@ -129,23 +250,32 @@ class SubgraphSelector(nn.Module):
         generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         n = node_emb.shape[0]
-        nodes = self.modulate(node_emb, question, selected)
+        modulated = self.modulate(node_emb, question, selected)
+        h = self.encode_graph(modulated, edge_index, edge_emb)
         src, dst = edge_index[0], edge_index[1]
-        causal = association_differential(self._edge_scores(nodes, edge_emb, src, dst), src, dst, n)
-        relevance = self.query_differential(nodes, question, generator)
-        similarity = torch.nan_to_num(F.cosine_similarity(nodes.unsqueeze(1), nodes.unsqueeze(0), dim=-1), nan=0.0)
+        causal = association_differential(self._edge_scores(h, edge_emb, src, dst), src, dst, n)
+        relevance = self.query_differential(modulated, h, edge_index, edge_emb, question, generator)
+        similarity = torch.nan_to_num(F.cosine_similarity(h.unsqueeze(1), h.unsqueeze(0), dim=-1), nan=0.0)
         # u_ij uses r_qj; the selection logit below uses r_qi.
         attention_scores = similarity + self.lambda1 * causal + self.lambda2 * relevance.unsqueeze(0)
         if n > 1:
-            attention_scores = attention_scores.masked_fill(torch.eye(n, dtype=torch.bool, device=nodes.device), float("-inf"))
+            attention_scores = attention_scores.masked_fill(
+                torch.eye(n, dtype=torch.bool, device=h.device), float("-inf")
+            )
             attention = F.softmax(attention_scores, dim=1)
         else:
-            attention = torch.zeros((n, n), device=nodes.device, dtype=nodes.dtype)
+            attention = torch.zeros((n, n), device=h.device, dtype=h.dtype)
         mixed = self.lambda1 * causal + self.lambda2 * relevance.unsqueeze(1)
         logits = (attention * mixed).sum(dim=1)
         if selected.any():
             logits = logits.masked_fill(selected, float("-inf"))
-        return logits, {"causal": causal, "relevance": relevance, "similarity": similarity, "attention": attention}
+        return logits, {
+            "h": h,
+            "causal": causal,
+            "relevance": relevance,
+            "similarity": similarity,
+            "attention": attention,
+        }
 
 
 @dataclass
@@ -156,6 +286,16 @@ class SampleTensors:
     question: torch.Tensor
     weights: torch.Tensor
     node_ids: list[str]
+
+    def to(self, device: torch.device) -> SampleTensors:
+        return SampleTensors(
+            node_emb=self.node_emb.to(device),
+            edge_emb=self.edge_emb.to(device),
+            edge_index=self.edge_index.to(device),
+            question=self.question.to(device),
+            weights=self.weights.to(device),
+            node_ids=self.node_ids,
+        )
 
 
 def prepare_sample(record: dict) -> SampleTensors:
@@ -188,13 +328,23 @@ def prepare_sample(record: dict) -> SampleTensors:
     )
 
 
-def iterative_select(model: SubgraphSelector, sample: SampleTensors, steps: int, tau: float, train: bool, generator: torch.Generator | None = None) -> tuple[torch.Tensor, list[int]]:
+def iterative_select(
+    model: SubgraphSelector,
+    sample: SampleTensors,
+    steps: int,
+    tau: float,
+    train: bool,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, list[int]]:
     n = sample.node_emb.shape[0]
-    selected = torch.zeros(n, dtype=torch.bool)
-    aggregated = torch.zeros(n, dtype=torch.float32)
+    device = sample.node_emb.device
+    selected = torch.zeros(n, dtype=torch.bool, device=device)
+    aggregated = torch.zeros(n, dtype=sample.node_emb.dtype, device=device)
     chosen: list[int] = []
     for _ in range(min(steps, n)):
-        logits, _ = model.selection_logits(sample.node_emb, sample.edge_emb, sample.edge_index, sample.question, selected, generator)
+        logits, _ = model.selection_logits(
+            sample.node_emb, sample.edge_emb, sample.edge_index, sample.question, selected, generator
+        )
         probabilities = F.gumbel_softmax(logits, tau=tau, hard=False, dim=0) if train else F.softmax(logits, dim=0)
         probabilities = torch.nan_to_num(probabilities, nan=0.0)
         choice = int(torch.argmax(probabilities).item())
@@ -217,9 +367,31 @@ def learning_rate(step: int, total_steps: int, warmup_steps: int, base_lr: float
     return max(floor_lr, base_lr * float(total_steps - step) / float(remain))
 
 
-def train_selector(records: list[dict], *, epochs: int = 10, batch_size: int = 200, steps: int = 3, tau: float = 1.0, base_lr: float = 1e-4, floor_lr: float = 1e-5, warmup_epochs: int = 1, reference_samples: int = 4, seed: int = 0) -> SubgraphSelector:
-    samples = [prepare_sample(record) for record in records]
-    model = SubgraphSelector(samples[0].node_emb.shape[-1], reference_samples=reference_samples)
+def train_selector(
+    records: list[dict],
+    *,
+    epochs: int = 10,
+    batch_size: int = 200,
+    steps: int = 3,
+    tau: float = 1.0,
+    base_lr: float = 1e-4,
+    floor_lr: float = 1e-5,
+    warmup_epochs: int = 1,
+    hidden_dim: int = 512,
+    gnn_layers: int = 3,
+    reference_samples: int = 4,
+    seed: int = 0,
+    device: str | torch.device | None = None,
+) -> SubgraphSelector:
+    target_device = resolve_device(device)
+    torch.manual_seed(seed)
+    samples = [prepare_sample(record).to(target_device) for record in records]
+    model = SubgraphSelector(
+        dim=samples[0].node_emb.shape[-1],
+        hidden_dim=hidden_dim,
+        gnn_layers=gnn_layers,
+        reference_samples=reference_samples,
+    ).to(target_device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr)
     steps_per_epoch = max(1, math.ceil(len(samples) / batch_size))
     total_steps = epochs * steps_per_epoch
@@ -231,7 +403,7 @@ def train_selector(records: list[dict], *, epochs: int = 10, batch_size: int = 2
         order = torch.randperm(len(samples), generator=generator).tolist()
         epoch_loss, epoch_batches, lr = 0.0, 0, base_lr
         for start in range(0, len(samples), batch_size):
-            batch = [samples[index] for index in order[start:start + batch_size]]
+            batch = [samples[index] for index in order[start : start + batch_size]]
             lr = learning_rate(step_id, total_steps, warmup_steps, base_lr, floor_lr)
             for group in optimizer.param_groups:
                 group["lr"] = lr
@@ -251,9 +423,15 @@ def train_selector(records: list[dict], *, epochs: int = 10, batch_size: int = 2
 
 
 @torch.no_grad()
-def select_nodes(model: SubgraphSelector, record: dict, steps: int = 3) -> list[str]:
+def select_nodes(
+    model: SubgraphSelector,
+    record: dict,
+    steps: int = 3,
+    device: str | torch.device | None = None,
+) -> list[str]:
     model.eval()
-    sample = prepare_sample(record)
+    target_device = resolve_device(device) if device is not None else next(model.parameters()).device
+    sample = prepare_sample(record).to(target_device)
     _, chosen = iterative_select(model, sample, steps, 1.0, False)
     return [sample.node_ids[index] for index in chosen]
 
@@ -275,12 +453,19 @@ def self_check() -> None:
     _assert_close("node weights", weights, torch.tensor([2.0, 1.0, -2.0, -1.0]))
 
     torch.manual_seed(0)
-    model = SubgraphSelector(8, reference_samples=2)
+    model = SubgraphSelector(8, hidden_dim=16, gnn_layers=3, reference_samples=2)
     node_emb = F.normalize(torch.randn(4, 8), dim=-1)
     question = F.normalize(torch.randn(8), dim=0)
     edge_index = torch.tensor([[0, 1, 2], [1, 2, 0]])
     edge_emb = F.normalize(torch.randn(3, 8), dim=-1)
-    logits, aux = model.selection_logits(node_emb, edge_emb, edge_index, question, torch.zeros(4, dtype=torch.bool), torch.Generator().manual_seed(1))
+    logits, aux = model.selection_logits(
+        node_emb,
+        edge_emb,
+        edge_index,
+        question,
+        torch.zeros(4, dtype=torch.bool),
+        torch.Generator().manual_seed(1),
+    )
     mixed = model.lambda1 * aux["causal"] + model.lambda2 * aux["relevance"].unsqueeze(1)
     _assert_close("selection logit", logits, (aux["attention"] * mixed).sum(dim=1))
     if float(aux["causal"][0, 3].detach()) != 0.0:

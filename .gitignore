@@ -1,3 +1,4 @@
+# macOS
 .DS_Store
 .AppleDouble
 .LSOverride
@@ -10,3 +11,22 @@ __MACOSX/
 Network Trash Folder
 Temporary Items
 .apdisk
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# IDE & environment
+.idea/
+.vscode/
+.env
+
+# Generated artifacts
+runs/
+*.pt
+*.pth
+data/samples.jsonl
